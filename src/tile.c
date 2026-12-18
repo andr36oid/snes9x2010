@@ -1730,6 +1730,45 @@ static void DrawTile16_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t Start
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
+#if defined(TILE_HAVE_NEON) && defined(__aarch64__)
+        /* A 2/4 bpp tile uses at most 16 colours. The last palette starts
+         * at 124 for 2 bpp or 240 for 4 bpp in a 256-entry colour map.
+         * Load the table once per tile, after SELECT_PALETTE, including
+         * the black map selected by the colour window. */
+        if (BG.TileShift == 4 || BG.TileShift == 5)
+        {
+            const uint8_t *pal = (const uint8_t *) GFX.ScreenColors;
+            uint8x16x2_t table;
+            const uint8x8_t z1 = vdup_n_u8(GFX.Z1);
+            const uint8x8_t z2 = vdup_n_u8(GFX.Z2);
+            const uint32_t pitch = S9xCurRenderRegs->PPL;
+            uint8_t *db = GFX.DB;
+            uint16_t *s = GFX.S;
+            table.val[0] = vld1q_u8(pal);
+            table.val[1] = vld1q_u8(pal + 16);
+            for (l = LineCount; l > 0; l--, bp += bp_step, Offset += pitch)
+            {
+                uint8x8_t pix = vld1_u8(bp);
+                uint8x8_t old_z = vld1_u8(db + Offset);
+                uint8x8_t mask, even;
+                uint8x8x2_t pairs;
+                uint8x16_t index, colors;
+                if (hflip)
+                    pix = vrev64_u8(pix);
+                mask = vbic_u8(vcgt_u8(z1, old_z), vceq_u8(pix, vdup_n_u8(0)));
+                /* The two bytes of colour i are at 2*i and 2*i+1. */
+                even = vshl_n_u8(pix, 1);
+                pairs = vzip_u8(even, vadd_u8(even, vdup_n_u8(1)));
+                index = vcombine_u8(pairs.val[0], pairs.val[1]);
+                colors = vqtbl2q_u8(table, index);
+                vst1_u8(db + Offset, vbsl_u8(mask, z2, old_z));
+                vst1q_u16(s + Offset, vbslq_u16(
+                    vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask)),
+                    vreinterpretq_u16_u8(colors), vld1q_u16(s + Offset)));
+            }
+            return;
+        }
+#endif
         for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
         {
             tile_draw_row_nomath_n1x1(GFX.DB + Offset, GFX.S + Offset, bp,
@@ -5617,6 +5656,15 @@ static void DrawClippedTile16_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
     uint8_t *pCache, *bp, Pix;
     int32_t l;
     uint32_t endpix;
+#if defined(TILE_HAVE_NEON) && defined(__aarch64__)
+    /* Offset-per-tile backgrounds often request an entire row through
+     * the clipped renderer. Let the full renderer fetch the tile once. */
+    if (StartPixel == 0 && Width >= 8)
+    {
+        DrawTile16_Normal1x1(Tile, Offset, StartLine, LineCount);
+        return;
+    }
+#endif
     GET_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
@@ -11439,7 +11487,9 @@ static void DrawBackdrop16Add_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_
     {
         const uint16x8_t vMain  = vdupq_n_u16(main_color);
         const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
+#if defined(__aarch64__)
+        const uint16x8_t fixed_sum = tile_color_add_neon(vMain, vFixed);
+#endif
         for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
         {
             x = Left;
@@ -11452,17 +11502,30 @@ static void DrawBackdrop16Add_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_
                 uint8x8_t  db    = vld1_u8(db_ptr);
                 uint8x8_t  mask8 = vceq_u8(db, vdup_n_u8(0));
 
-                uint8x8_t  sd      = vld1_u8(sdb_ptr);
-                uint16x8_t vSub    = vld1q_u16(sub_ptr);
-                uint16x8_t operand = tile_select_sub_or_fixed_neon(sd, vSub, vFixed);
-                uint16x8_t pix     = tile_color_add_neon(vMain, operand);
+                uint8x8_t sd;
+                uint16x8_t pix;
+#if defined(__aarch64__)
+                /* Only pixels with zero depth can show the backdrop. */
+                if (vminv_u8(db) != 0)
+                    continue;
+#endif
+                sd = vld1_u8(sdb_ptr);
+#if defined(__aarch64__)
+                /* Reuse the fixed sum unless a visible pixel uses the
+                 * subscreen. Hidden lanes are discarded by mask16. */
+                if (!(vget_lane_u64(vreinterpret_u64_u8(vand_u8(sd, mask8)), 0)
+                        & UINT64_C(0x2020202020202020)))
+                    pix = fixed_sum;
+                else
+#endif
+                {
+                    uint16x8_t vSub = vld1q_u16(sub_ptr);
+                    uint16x8_t operand = tile_select_sub_or_fixed_neon(sd, vSub, vFixed);
+                    pix = tile_color_add_neon(vMain, operand);
+                }
 
-                uint16x8_t mask16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8));
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-                uint8x8_t  newdb = vbsl_u8(mask8, vOne8, db);
-                vst1_u8(db_ptr, newdb);
+                TILE_ROW_STORE_NEON(db_ptr, s_ptr, mask8,
+                    vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8)), db, 1, pix);
             }
             for (; x < Right; x++)
                 BACKDROP_PIXEL_N1x1(x, REGMATH, ADD)
