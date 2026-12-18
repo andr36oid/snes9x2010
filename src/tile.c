@@ -1707,6 +1707,27 @@ static INLINE void tile_draw_row_maths12_sub_n1x1(
 
 #endif /* TILE_HAVE_SSE2 || TILE_HAVE_NEON */
 
+#if defined(TILE_HAVE_NEON) && defined(__aarch64__)
+static INLINE void tile_draw_indexed_row(uint8_t *db, uint16_t *s, uint8x8_t pix,
+        uint8x16x2_t table, uint8x8_t z1, uint8x8_t z2)
+{
+    uint8x8_t old_z = vld1_u8(db);
+    uint8x8_t mask, even;
+    uint8x8x2_t pairs;
+    uint8x16_t index, colors;
+    mask = vbic_u8(vcgt_u8(z1, old_z), vceq_u8(pix, vdup_n_u8(0)));
+    /* The two bytes of colour i are at 2*i and 2*i+1. */
+    even = vshl_n_u8(pix, 1);
+    pairs = vzip_u8(even, vadd_u8(even, vdup_n_u8(1)));
+    index = vcombine_u8(pairs.val[0], pairs.val[1]);
+    colors = vqtbl2q_u8(table, index);
+    vst1_u8(db, vbsl_u8(mask, z2, old_z));
+    vst1q_u16(s, vbslq_u16(
+        vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask)),
+        vreinterpretq_u16_u8(colors), vld1q_u16(s)));
+}
+#endif
+
 /* DrawTile16 NAME2 = Normal1x1: 7 math variants. */
 static void DrawTile16_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
 {
@@ -1746,25 +1767,18 @@ static void DrawTile16_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t Start
             uint16_t *s = GFX.S;
             table.val[0] = vld1q_u8(pal);
             table.val[1] = vld1q_u8(pal + 16);
-            for (l = LineCount; l > 0; l--, bp += bp_step, Offset += pitch)
+            /* Select orientation once for all rows of this tile. */
+            if (hflip)
             {
-                uint8x8_t pix = vld1_u8(bp);
-                uint8x8_t old_z = vld1_u8(db + Offset);
-                uint8x8_t mask, even;
-                uint8x8x2_t pairs;
-                uint8x16_t index, colors;
-                if (hflip)
-                    pix = vrev64_u8(pix);
-                mask = vbic_u8(vcgt_u8(z1, old_z), vceq_u8(pix, vdup_n_u8(0)));
-                /* The two bytes of colour i are at 2*i and 2*i+1. */
-                even = vshl_n_u8(pix, 1);
-                pairs = vzip_u8(even, vadd_u8(even, vdup_n_u8(1)));
-                index = vcombine_u8(pairs.val[0], pairs.val[1]);
-                colors = vqtbl2q_u8(table, index);
-                vst1_u8(db + Offset, vbsl_u8(mask, z2, old_z));
-                vst1q_u16(s + Offset, vbslq_u16(
-                    vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask)),
-                    vreinterpretq_u16_u8(colors), vld1q_u16(s + Offset)));
+                for (l = LineCount; l > 0; l--, bp += bp_step, Offset += pitch)
+                    tile_draw_indexed_row(db + Offset, s + Offset,
+                        vrev64_u8(vld1_u8(bp)), table, z1, z2);
+            }
+            else
+            {
+                for (l = LineCount; l > 0; l--, bp += bp_step, Offset += pitch)
+                    tile_draw_indexed_row(db + Offset, s + Offset,
+                        vld1_u8(bp), table, z1, z2);
             }
             return;
         }
@@ -13514,79 +13528,33 @@ static int m7hr_blend_smooth_cold(uint8_t p_tl, uint8_t p_tr, uint8_t p_bl, uint
 			: m7hr_blend_smooth_cold((p_tl), (p_tr), (p_bl), (p_br), \
 			                         (Xf), (Yf), (out))))
 
-/* Stable path: X-only blend on the floor-Y row. Yf is unused.
- * Cold body — fast paths are in the inline wrapper below. */
-#ifdef __GNUC__
-__attribute__((noinline))
-#endif
-static int m7hr_blend_stable_cold(uint8_t p_tl, uint8_t p_tr, uint8_t p_bl, uint8_t p_br,
-                             uint32_t Xf, uint16_t *out)
-{
-	uint8_t op_tl = (p_tl != 0);
-	uint8_t op_tr = (p_tr != 0);
-	uint8_t op_bl = (p_bl != 0);
-	uint8_t op_br = (p_br != 0);
-	uint8_t op_mask = op_tl | (op_tr << 1) | (op_bl << 2) | (op_br << 3);
-
-	(void)p_bl; (void)p_br;
-	(void)op_bl; (void)op_br;
-
-	if (op_mask == 0)
-		return 0; /* All transparent: skip. */
-
-	if (op_mask == 0xF)
-	{
-		/* All opaque: X-only blend on top row. Same-index early-out. */
-		if (p_tl == p_tr)
-			*out = GFX.ScreenColors[p_tl];
-		else
-		{
-			uint16_t c_tl = GFX.ScreenColors[p_tl];
-			uint16_t c_tr = GFX.ScreenColors[p_tr];
-			uint16_t blended;
-			M7HR_BLEND_RGB(blended, c_tl, c_tr, Xf);
-			*out = blended;
-		}
-		return 1;
-	}
-
-	/* Mixed transparency: alpha-aware horizontal blend on top row. */
-	{
-		uint32_t wx1_ = Xf, wx0_ = 256 - wx1_;
-		uint32_t w_l_ = op_tl ? wx0_ : 0;
-		uint32_t w_r_ = op_tr ? wx1_ : 0;
-		uint32_t wsum_ = w_l_ + w_r_;
-		uint16_t c_l, c_r;
-		uint32_t r_, g_, b_;
-		if (wsum_ == 0)
-			return 0;
-		c_l = op_tl ? GFX.ScreenColors[p_tl] : 0;
-		c_r = op_tr ? GFX.ScreenColors[p_tr] : 0;
-		r_ = ((c_l >> 11) & 0x1f) * w_l_ + ((c_r >> 11) & 0x1f) * w_r_;
-		g_ = ((c_l >>  6) & 0x1f) * w_l_ + ((c_r >>  6) & 0x1f) * w_r_;
-		b_ = ( c_l        & 0x1f) * w_l_ + ( c_r        & 0x1f) * w_r_;
-		*out = (uint16_t)(((r_ / wsum_) << 11) | ((g_ / wsum_) << 6) | (b_ / wsum_));
-		return 1;
-	}
-}
-
-/* Inline fast-path wrapper for m7hr_blend_stable. Same two cases
- * as m7hr_blend_smooth: all-transparent skip and all-four-corners-
- * equal short-circuit. (The "all 4 equal" case happens to produce
- * the same answer in both blends because bilinear interpolation
- * over identical samples is the identity regardless of the weight
- * scheme.) */
+/* Stable path: X-only on the top row. Two opaque top pixels
+ * always have total weight 256. With one visible pixel its weight
+ * cancels, except for a right pixel with zero weight. The original
+ * all-opaque same-index shortcut alone keeps the low green bit. */
 static INLINE int m7hr_blend_stable(uint8_t p_tl, uint8_t p_tr, uint8_t p_bl, uint8_t p_br,
                                     uint32_t Xf, uint16_t *out)
 {
-	if ((p_tl | p_tr | p_bl | p_br) == 0)
-		return 0;
-	if (p_tr == p_tl && p_bl == p_tl && p_br == p_tl)
+	uint16_t left, right;
+	if (!p_tl)
 	{
-		*out = GFX.ScreenColors[p_tl];
+		if (!p_tr || !Xf)
+			return 0;
+		*out = GFX.ScreenColors[p_tr] & 0xffdf;
 		return 1;
 	}
-	return m7hr_blend_stable_cold(p_tl, p_tr, p_bl, p_br, Xf, out);
+
+	left = GFX.ScreenColors[p_tl];
+	if (p_tl == p_tr)
+		*out = (p_bl && p_br) ? left : (left & 0xffdf);
+	else if (!p_tr)
+		*out = left & 0xffdf;
+	else
+	{
+		right = GFX.ScreenColors[p_tr];
+		M7HR_BLEND_RGB(*out, left, right, Xf);
+	}
+	return 1;
 }
 
 #define M7HR_BLEND_AND_WRITE(out_offset, p_tl, p_tr, p_bl, p_br, b_tl_raw, Xf, Yf, \
@@ -13764,15 +13732,12 @@ static INLINE int m7hr_blend_stable(uint8_t p_tl, uint8_t p_tr, uint8_t p_bl, ui
  * character's 64 graphics bytes become one contiguous cache line instead
  * of straddling two.
  *
- * Planes are rebuilt from authoritative VRAM at the top of every
- * DrawBackgroundMode7 (S9xMode7DeinterleaveVRAM).  VRAM is only safely
- * written during VBlank/forced-blank, so it is stable across a frame's
- * Mode 7 rendering and the snapshot can never be stale within a rendered
- * region.  No VRAM-write hooks; ~3 us per rebuild. */
+ * Refresh both planes before each span whose renderer may use them.
+ * Bilinear renderers sample the original VRAM bytes directly. */
 static uint8_t Mode7TileMap[0x8000];
 static uint8_t Mode7Gfx[0x8000];
 
-void S9xMode7DeinterleaveVRAM (void)
+static void S9xMode7DeinterleaveVRAM (void)
 {
 	const uint8_t *v = Memory.VRAM;
 	int i;
@@ -36876,6 +36841,34 @@ static void (*Renderers_DrawMode7BG2BL1XNormal1x1[9]) (uint32_t, uint32_t, int) 
  * Dispatch helpers: select renderer pointers based on PPU state
  * ==================================================================== */
 
+
+/* Only skip the copy for a known pair from the same bilinear
+ * table. Wrappers, mosaic, and all unknown pairs take the full
+ * rebuild. No validity flag or snapshot survives to the next span. */
+void S9xPrepareMode7VRAM (S9xMode7Renderer math, S9xMode7Renderer nomath)
+{
+	static S9xMode7Renderer const * const direct[] =
+	{
+		Renderers_DrawMode7BG1BL1XNormal1x1,
+		Renderers_DrawMode7BG2BL1XNormal1x1,
+		Renderers_DrawMode7BG1BLNormal1x1,
+		Renderers_DrawMode7BG2BLNormal1x1,
+		Renderers_DrawMode7BG1BL4XNormal1x1,
+		Renderers_DrawMode7BG2BL4XNormal1x1
+	};
+	unsigned i, j;
+	for (i = 0; i < sizeof(direct) / sizeof(direct[0]); i++)
+	{
+		if (nomath == direct[i][0])
+		{
+			for (j = 0; j < 9; j++)
+				if (math == direct[i][j])
+					return;
+			break;
+		}
+	}
+	S9xMode7DeinterleaveVRAM();
+}
 
 /* Functions to select which converter and renderer to use. */
 

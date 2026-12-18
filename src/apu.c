@@ -979,6 +979,18 @@ static void dsp_voice_V3c( dsp_voice_t* v )
 	if ( dsp_m.t_pmon & v->vbit )
 		dsp_m.t_pitch += ((dsp_m.t_output >> 5) * dsp_m.t_pitch) >> 10;
 	
+	/* At the floor of release, pitch modulation above still applies.
+	 * KON can restart the voice on its sampling edge. Otherwise KOFF,
+	 * reset and BRR end all leave this envelope in the same state.
+	 * V4/V5 must still decode, advance pitch and publish ENDX. */
+	if ( !v->env && v->env_mode == ENV_RELEASE && !v->kon_delay &&
+	     !(dsp_m.every_other_sample && (dsp_m.kon & v->vbit)) )
+	{
+		dsp_m.t_output = 0;
+		v->t_envx_out = 0;
+		return;
+	}
+
 	if ( v->kon_delay )
 	{
 		/* Get ready to start BRR decoding on next sample */
@@ -1071,8 +1083,15 @@ static void dsp_voice_V3c( dsp_voice_t* v )
 
 static INLINE void dsp_voice_output( dsp_voice_t const* v, int ch )
 {
+	int amp;
+
+	/* The sums start at zero or a signed 16-bit state value and are
+	 * clamped after each addition. A zero sample cannot change them. */
+	if ( !dsp_m.t_output )
+		return;
+
 	/* Apply left/right volume */
-	int amp = (dsp_m.t_output * (int8_t) VREG(v->regs,VOLL + ch)) >> 7;
+	amp = (dsp_m.t_output * (int8_t) VREG(v->regs,VOLL + ch)) >> 7;
 
 	/* Add to output total */
 	dsp_m.t_main_out [ch] += amp;

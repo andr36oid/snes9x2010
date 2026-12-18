@@ -4690,7 +4690,7 @@ static void fx_writeRegisterSpace (void)
 
 int		fx_cycle_accuracy = 1;	/* set from the core option (default on) */
 static uint8_t	fx_OpcodeCycles[1024];	/* indexed by (vStatusReg & 0x300) | opcode, i.e. 0..0x3ff */
-static uint32_t	fx_multWait;
+static uint8_t	fx_SlowMultCycles[1024];
 static int	fx_cycleTableReady = 0;
 
 /* --- Hardware-derived GSU timing (backported from snes9xgit mainline) ---------
@@ -4789,6 +4789,9 @@ static void fx_initCycleTable (void)
 	fx_OpcodeCycles[0xdf] = FX_CYC_MEM;	/* getc */
 	for (op = 0xa0; op <= 0xaf; op++) { fx_OpcodeCycles[(1<<8)|op] = FX_CYC_MEM; fx_OpcodeCycles[(2<<8)|op] = FX_CYC_MEM; } /* lms/sms */
 	for (op = 0xf0; op <= 0xff; op++) { fx_OpcodeCycles[(1<<8)|op] = FX_CYC_MEM; fx_OpcodeCycles[(2<<8)|op] = FX_CYC_MEM; } /* lm/sm   */
+	/* MS0 changes only the 0x80..0x8f family in each ALT table. */
+	for (op = 0; op < 1024; op++)
+		fx_SlowMultCycles[op] = fx_OpcodeCycles[op] + ((op & 0xf0) == 0x80);
 	fx_cycleTableReady = 1;
 }
 
@@ -4796,6 +4799,7 @@ void S9xSuperFXExec (void)
 {
 	uint8_t address_valid;
 	uint16_t GSUStatus;
+	const uint8_t *cycles;
 	/* EMULATE FX CHIP*/
 	/* Execute until the next stop instruction*/
 	uint32_t nInstructions = (Memory.FillRAM[0x3000 + GSU_CLSR] & 1) ? SuperFX.speedPerLine * 2 : SuperFX.speedPerLine;
@@ -4805,7 +4809,7 @@ void S9xSuperFXExec (void)
 
 	if (fx_cycle_accuracy && !fx_cycleTableReady) fx_initCycleTable();
 	if (fx_hw_timing && !fx_hwTablesReady) fx_initHwTables();
-	fx_multWait = (GSU.pvRegisters[GSU_CFGR] & 0x20) ? 0 : 1;
+	cycles = (GSU.pvRegisters[GSU_CFGR] & 0x20) ? fx_OpcodeCycles : fx_SlowMultCycles;
    
 	/* Check if we start inside the cache*/
 	if (GSU.bCacheActive && R15 >= GSU.vCacheBaseReg && R15 < (GSU.vCacheBaseReg + 512))
@@ -4904,18 +4908,23 @@ void S9xSuperFXExec (void)
 		else
 		{
 			/* Per-opcode cycle budget (see fx_initCycleTable above). */
-			GSU.vCounter = (uint32_t)((uint64_t)nInstructions * FX_CYC_AVG_NUM / FX_CYC_AVG_DEN);
-			while (TF(G) && GSU.vCounter > 0)
+			uint32_t remaining = (uint32_t)((uint64_t)nInstructions * FX_CYC_AVG_NUM / FX_CYC_AVG_DEN);
+			GSU.vCounter = remaining;
+			while (TF(G) && remaining > 0)
 			{
 				uint32_t	vOpcode = (uint32_t) PIPE;
 				uint32_t	idx, cost;
 				FETCHPIPE;
 				idx = (GSU.vStatusReg & 0x300) | vOpcode;
 				(*fx_OpcodeTable[idx])();
-				cost = fx_OpcodeCycles[idx];
-				if ((vOpcode & 0xf0) == 0x80) cost += fx_multWait;	/* MS0=0 slow multiply */
-				GSU.vCounter = (GSU.vCounter > cost) ? (GSU.vCounter - cost) : 0;
+				cost = cycles[idx];
+				remaining = (remaining > cost) ? (remaining - cost) : 0;
 			}
+			/* STOP clears G and writes zero to vCounter itself. Leave
+			 * that write intact, including a STOP with budget to spare.
+			 * An initially clear G retains the initial budget above. */
+			if (TF(G))
+				GSU.vCounter = remaining;
 		}
 	}
 	else
