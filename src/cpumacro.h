@@ -311,11 +311,17 @@ mOPC(OP, Memory, ADDR, WRAP, FUNC)
 		Registers.PCw = newPC.W;
 #endif
 
+#define BRANCH_PLAIN(newPC) Registers.PCw = newPC.W;
+
 #define bOP(OP, REL, COND, CHK, E) \
-static void Op##OP (void) \
+	MAKE_BRANCH(Op##OP, REL##_J, COND, E, BRANCH_PLAIN) \
+	MAKE_BRANCH(Poll##OP, REL##_J, COND, E, BRANCH_SAME_BLOCK)
+
+#define MAKE_BRANCH(NAME, REL, COND, E, SAME_BLOCK) \
+static void NAME (void) \
 { \
 	pair	newPC; \
-	newPC.W = REL##_J(); \
+	newPC.W = REL(); \
 	if (COND) \
 	{ \
 		AddCycles(ONE_CYCLE); \
@@ -323,7 +329,7 @@ static void Op##OP (void) \
 		if ((Registers.PCw & ~MEMMAP_MASK) != (newPC.W & ~MEMMAP_MASK)) \
 			S9xSetPCBase(ICPU.ShiftedPB + newPC.W); \
 		else \
-			BRANCH_SAME_BLOCK(newPC) \
+			SAME_BLOCK(newPC) \
 	} \
 }
 

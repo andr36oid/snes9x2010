@@ -1688,6 +1688,14 @@ static int S9xSA1PollSkip (void)
 
 #include "cpuops_.h"
 
+void S9xSA1SetPolling (int enabled)
+{
+	/* Complete any outstanding phase before changing dispatch. */
+	sa1poll_sync(0);
+	sa1poll_reset();
+	SetPollOpcodes(enabled);
+}
+
 void S9xSA1MainLoop (void)
 {
 	int i;

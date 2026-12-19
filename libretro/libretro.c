@@ -454,6 +454,48 @@ static void retro_set_audio_buff_status_cb(void) {
 	update_audio_latency = true;
 }
 
+/* Re-reading the Super FX speed normally resets the chip, including
+ * registers shared with SA-1. Avoid this only for an isolated change to
+ * the wait-loop option. Compare every other registered value, including
+ * restart-only options. Keep pointers to our constant strings, never to
+ * frontend storage. Unknown values retain the usual reset behaviour. */
+#define WAIT_LOOP_KEY "snes9x_2010_skip_wait_loops"
+
+static bool other_options_unchanged(void)
+{
+	static const char *previous[sizeof(option_defs_us) / sizeof(option_defs_us[0])];
+	bool same = true;
+	unsigned i;
+
+	for (i = 0; option_defs_us[i].key; i++)
+	{
+		const struct retro_core_option_v2_definition *def = &option_defs_us[i];
+		struct retro_variable var;
+		const char *value = NULL;
+		unsigned j;
+
+		if (!strcmp(def->key, WAIT_LOOP_KEY))
+			continue;
+
+		var.key = def->key;
+		var.value = NULL;
+		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+		{
+			for (j = 0; def->values[j].value; j++)
+				if (!strcmp(var.value, def->values[j].value))
+				{
+					value = def->values[j].value;
+					break;
+				}
+		}
+
+		if (!value || value != previous[i])
+			same = false;
+		previous[i] = value;
+	}
+	return same;
+}
+
 static void check_variables(bool first_run)
 {
 	bool reset_sfx = false;
@@ -462,6 +504,14 @@ static void check_variables(bool first_run)
 	bool prev_force_ntsc;
 	bool prev_force_pal;
 	bool prev_frameskip_type;
+
+	bool old_skip = Settings.SkipWaitLoops;
+	bool others_same = other_options_unchanged();
+
+	var.key = WAIT_LOOP_KEY;
+	var.value = NULL;
+	Settings.SkipWaitLoops = !(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+			var.value && !strcmp(var.value, "disabled"));
 
 	var.key = "snes9x_2010_region";
 	var.value = NULL;
@@ -753,7 +803,7 @@ static void check_variables(bool first_run)
 	if (old_filter != snes_ntsc_filter)
 		snes_ntsc_init(&snes_ntsc, &ntsc_setup);
 
-	if (reset_sfx)
+	if (reset_sfx && (first_run || !others_same || old_skip == Settings.SkipWaitLoops))
 		S9xResetSuperFX();
 }
 

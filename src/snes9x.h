@@ -439,6 +439,7 @@ struct SSettings
    uint32_t SuperFXSpeedPerLine; /* GSU clock cycles per second (already scaled by the 0.417 duty factor) */
    uint8_t	FastSavestates;
    uint8_t	HardDisableAudio;
+   uint8_t	SkipWaitLoops;
 };
 
 struct SSNESGameFixes

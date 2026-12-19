@@ -204,9 +204,21 @@ static uint8_t finishedFrame = false;
 
 /* Counts S9xDoHEventProcessing calls for S9xPollHint. */
 static uint32_t poll_events;
+#define POLL_MAX_BODY	12
+static void SetPollOpcodes (int enabled);
 
 void S9xMainLoop (void)
 {
+	/* The tables survive resets and state loads. Switch before the first
+	 * opcode after a mode change, once the new cartridge is known. */
+	static int previous = 0;
+	int enabled = Settings.SkipWaitLoops && !Settings.SuperFX;
+	if (enabled != previous)
+	{
+		S9xSA1SetPolling(enabled);
+		SetPollOpcodes(enabled);
+		previous = enabled;
+	}
 	do
 	{
 		do
@@ -1297,7 +1309,6 @@ void S9xDoHEventProcessing (void)
  * round costs. The round in which the event fires, and everything after
  * it, runs normally. WAI re-executes itself until an interrupt and is
  * handled the same way. */
-#define POLL_MAX_BODY	12
 #define POLL_MAX_INSN	4
 #define POLL_MAX_ROUNDS	5
 
