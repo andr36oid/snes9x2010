@@ -202,6 +202,9 @@ static uint8_t idle_loop_elimination_enable;
 
 static uint8_t finishedFrame = false;
 
+/* Counts S9xDoHEventProcessing calls for S9xPollHint. */
+static uint32_t poll_events;
+
 void S9xMainLoop (void)
 {
 	do
@@ -320,6 +323,9 @@ void S9xMainLoop (void)
 			break;
 		}
 	} while (!finishedFrame);
+
+	if (Settings.SA1)
+		S9xSA1PollSync();
 }
 
 
@@ -949,6 +955,8 @@ void S9xDoHEventProcessing (void)
 {
 	uint8_t tmp;
 
+	poll_events++;
+
 	switch (CPU.WhichEvent)
 	{
 		case HC_HBLANK_START_EVENT:
@@ -1266,6 +1274,294 @@ void S9xDoHEventProcessing (void)
 			break;
 	}
 
+}
+
+/* Exact fast path for S-CPU polling loops.
+ *
+ * A taken branch back over at most POLL_MAX_BODY bytes asks
+ * S9xPollHint whether the loop only reads: LDA, LDX, LDY, BIT, CMP, CPX,
+ * CPY, AND, ORA or EOR with immediate, direct page, absolute or long
+ * operands, plus conditional branches. Every operand must be RAM or ROM
+ * or one of the status registers in poll_readable, none of which change
+ * when read. Such a loop changes no memory, and between two events
+ * nothing else can either: DMA, HDMA, interrupts and the Super FX only
+ * run from events or register writes, and an SA-1 is only allowed when it
+ * is halted or itself in a polling loop (S9xSA1PollToken in sa1.c).
+ *
+ * The hint runs iterations exactly as S9xMainLoop would, including the
+ * SA-1 steps, until the loop is back at its head with all CPU state and
+ * the SA-1 token equal to where it started, except the two cycle
+ * counters. From then on every further round repeats it, so the rounds
+ * that end before the next event (and, for $4212, before the H-blank
+ * edge) are accounted for at once: Cycles and PrevCycles advance by whole
+ * round costs. The round in which the event fires, and everything after
+ * it, runs normally. WAI re-executes itself until an interrupt and is
+ * handled the same way. */
+#define POLL_MAX_BODY	12
+#define POLL_MAX_INSN	4
+#define POLL_MAX_ROUNDS	5
+
+static uint8_t		poll_active;
+static uint32_t		poll_bad_head = 0xffffffff;
+static uint32_t		poll_bad_key;
+
+/* A loop whose events come so close together that few whole rounds fit
+   between them gains less than the check costs. After POLL_POOR_TRIES
+   such checks in a row it runs normally for its next POLL_REST branches.
+   Running normally is always exact; this only decides where to look. */
+#define POLL_MIN_ITERS	4
+#define POLL_POOR_TRIES	4
+#define POLL_REST	64
+static uint32_t		poll_rest_head = 0xffffffff;
+static uint32_t		poll_rest_left;
+static uint32_t		poll_poor;
+
+/* RAM, ROM, and status registers that only change at events or through
+   register writes, and that have no side effect when read. */
+static int poll_readable (uint32_t address, int *hv)
+{
+	uint8_t		*p = Memory.Map[(address & 0xffffff) >> MEMMAP_SHIFT];
+	uint16_t	a = address & 0xffff;
+
+	if (p >= (uint8_t *) MAP_LAST)
+		return 1;
+	if ((intptr_t) p == MAP_CPU && (a == 0x4212 || a == 0x4213))
+	{
+		*hv = 1;
+		return 1;
+	}
+	if ((intptr_t) p == MAP_PPU && !Settings.MSU1)
+	{
+		if (Settings.SuperFX && a >= 0x3000 && a <= 0x32ff && a != 0x3031)
+			return 1;
+		if (Settings.SA1 && (a == 0x2300 || a == 0x2301))
+			return 1;
+	}
+	return 0;
+}
+
+/* Number of instructions before the closing branch, or 0. */
+static int poll_decode (uint16_t head, uint16_t branch, int *hv)
+{
+	uint16_t	pc = head;
+	int		count = 0;
+
+	while (pc != branch)
+	{
+		uint8_t		op = CPU.PCBase[pc];
+		uint8_t		o1 = CPU.PCBase[(uint16_t) (pc + 1)];
+		/* LDX, LDY, CPX and CPY follow the index width, the rest the
+		   accumulator width. */
+		int		wide = (op == 0xA6 || op == 0xA4 || op == 0xE4 || op == 0xC4 ||
+				        op == 0xAE || op == 0xAC || op == 0xEC || op == 0xCC) ?
+				       !CheckIndex() : !CheckMemory();
+		uint32_t	a;
+
+		if (++count > POLL_MAX_INSN)
+			return 0;
+
+		switch (op)
+		{
+			case 0xA5: case 0xA6: case 0xA4: case 0x24: case 0xC5:
+			case 0xE4: case 0xC4: case 0x25: case 0x05: case 0x45:
+				a = (uint16_t) (Registers.D.W + o1);
+				if (!poll_readable(a, hv) || (wide && !poll_readable((uint16_t) (a + 1), hv)))
+					return 0;
+				break;
+
+			case 0xAD: case 0xAE: case 0xAC: case 0x2C: case 0xCD:
+			case 0xEC: case 0xCC: case 0x2D: case 0x0D: case 0x4D:
+				a = ICPU.ShiftedDB + (o1 | (CPU.PCBase[(uint16_t) (pc + 2)] << 8));
+				if (!poll_readable(a, hv) || (wide && ((a & 0xffff) == 0xffff || !poll_readable(a + 1, hv))))
+					return 0;
+				break;
+
+			case 0xAF: case 0xCF: case 0x2F: case 0x0F: case 0x4F:
+				a = o1 | (CPU.PCBase[(uint16_t) (pc + 2)] << 8) | (CPU.PCBase[(uint16_t) (pc + 3)] << 16);
+				if (!poll_readable(a, hv) || (wide && ((a & 0xffff) == 0xffff || !poll_readable(a + 1, hv))))
+					return 0;
+				break;
+
+			case 0xA9: case 0xA2: case 0xA0: case 0x29: case 0x09:
+			case 0x49: case 0xC9: case 0xE0: case 0xC0: case 0x89:
+			case 0x10: case 0x30: case 0x50: case 0x70:
+			case 0x90: case 0xB0: case 0xD0: case 0xF0:
+				break;
+
+			default:
+				return 0;
+		}
+
+		pc += ICPU.S9xOpLengths[op];
+		if ((uint16_t) (branch - pc) > POLL_MAX_BODY)
+			return 0;
+	}
+
+	return count;
+}
+
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static void S9xPollHintSlow (uint16_t end)
+{
+	struct SRegisters	r0;
+	struct SICPU		i0;
+	struct SCPUState	c0, c1;
+	uint8_t			ob0;
+	uint16_t		next[POLL_MAX_INSN + 1];
+	uint32_t		head = Registers.PBPC;
+	uint32_t		key = Registers.P.W | ((uint32_t) Registers.D.W << 16);
+	uint32_t		token = 0, events;
+	int32_t			delta, limit, room;
+	int			count, i, round, hv = 0;
+
+	if (poll_active || CPU.Flags || finishedFrame || !CPU.PCBase)
+		return;
+	if (Settings.SA1 && !(token = S9xSA1PollToken()))
+		return;
+
+	count = idle_loop_elimination_enable ? 0 : poll_decode(Registers.PCw, (uint16_t) (end - 2), &hv);
+	if (!count)
+	{
+		poll_bad_head = head;
+		poll_bad_key = key;
+		return;
+	}
+
+	/* Address after each instruction while the loop stays inside. */
+	next[0] = Registers.PCw;
+	for (i = 0; i < count; i++)
+		next[i + 1] = next[i] + ICPU.S9xOpLengths[CPU.PCBase[next[i]]];
+
+	memcpy(&r0, &Registers, sizeof(r0));
+	memcpy(&i0, &ICPU, sizeof(i0));
+	memcpy(&c0, &CPU, sizeof(c0));
+	ob0 = OpenBus;
+	events = poll_events;
+
+	/* Rounds as S9xMainLoop runs them. Every instruction checked here lies
+	   inside this memory block, so its block-boundary check cannot fire. A
+	   flag raised by an event, the end of the frame or a jump out of the
+	   loop returns to S9xMainLoop at the same instruction boundary where
+	   it would have acted. */
+	poll_active = 1;
+	for (round = 0; round < POLL_MAX_ROUNDS; round++)
+	{
+		for (i = 0; i <= count; i++)
+		{
+			uint8_t	op;
+
+			CPU.PrevCycles = CPU.Cycles;
+			op = CPU.PCBase[Registers.PCw];
+			CPU.Cycles += CPU.MemSpeed;
+			Registers.PCw++;
+			(*ICPU.S9xOpcodes[op].S9xOpcode)();
+
+			if (Settings.SA1)
+				S9xSA1MainLoop();
+
+			if (CPU.Flags || finishedFrame)
+				break;
+			if (i < count && Registers.PCw != next[i + 1])
+				break;
+		}
+
+		if (i <= count || Registers.PBPC != head || events != poll_events)
+		{
+			poll_active = 0;
+			return;
+		}
+
+		memcpy(&c1, &CPU, sizeof(c1));
+		c1.Cycles = c0.Cycles;
+		c1.PrevCycles = c0.PrevCycles;
+		if (OpenBus == ob0 && !memcmp(&r0, &Registers, sizeof(r0)) &&
+		    !memcmp(&i0, &ICPU, sizeof(i0)) && !memcmp(&c0, &c1, sizeof(c0)) &&
+		    (!Settings.SA1 || S9xSA1PollToken() == token))
+			break;
+	}
+	poll_active = 0;
+
+	if (round == POLL_MAX_ROUNDS)
+		return;
+
+	/* With $4212 in the loop, stay on the same side of both H-blank edges
+	   as the first round. */
+	limit = CPU.NextEvent;
+	if (hv)
+	{
+		if (c0.Cycles < Timings.HBlankEnd)
+		{
+			if (limit > Timings.HBlankEnd)
+				limit = Timings.HBlankEnd;
+		}
+		else if (c0.Cycles < Timings.HBlankStart)
+		{
+			if (limit > Timings.HBlankStart)
+				limit = Timings.HBlankStart;
+		}
+	}
+
+	delta = CPU.Cycles - c0.Cycles;
+	room = limit - 1 - CPU.Cycles;
+	if (delta > 0 && room >= delta)
+	{
+		int32_t	skip = (room / delta) * delta;
+		CPU.Cycles += skip;
+		CPU.PrevCycles += skip;
+		if ((room / delta) * (round + 1) >= POLL_MIN_ITERS)
+		{
+			poll_poor = 0;
+			return;
+		}
+	}
+
+	if (++poll_poor >= POLL_POOR_TRIES)
+	{
+		poll_poor = 0;
+		poll_rest_head = head;
+		poll_rest_left = POLL_REST;
+	}
+}
+
+/* Loops already found not to be pure polls return here at once. */
+static INLINE void S9xPollHint (uint16_t end)
+{
+	if (poll_active)
+		return;
+	if (poll_rest_left && Registers.PBPC == poll_rest_head)
+	{
+		poll_rest_left--;
+		return;
+	}
+	if (Registers.PBPC == poll_bad_head &&
+	    (Registers.P.W | ((uint32_t) Registers.D.W << 16)) == poll_bad_key)
+		return;
+	S9xPollHintSlow(end);
+}
+
+static void S9xWaitHint (void)
+{
+	int32_t	delta, room;
+
+	if (Settings.SA1 || idle_loop_elimination_enable || CPU.Flags || finishedFrame || !CPU.PCBase)
+		return;
+	/* The next fetch of this WAI must not cross into another block. */
+	if ((Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[0xCB] >= MEMMAP_BLOCK_SIZE ||
+	    CPU.PCBase[Registers.PCw] != 0xCB)
+		return;
+
+	/* Each repeat adds the opcode fetch, then TWO_CYCLES with the event
+	   check, as S9xMainLoop and OpCB do. */
+	delta = CPU.MemSpeed + TWO_CYCLES;
+	room = CPU.NextEvent - 1 - CPU.Cycles;
+	if (delta > 0 && room >= delta)
+	{
+		int32_t	skip = (room / delta) * delta;
+		CPU.Cycles += skip;
+		CPU.PrevCycles = CPU.Cycles - delta;
+	}
 }
 
 #include "cpuops_.h"

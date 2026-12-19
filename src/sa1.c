@@ -184,8 +184,12 @@
 
 static uint8_t	SA1OpenBus;
 
+static void sa1poll_reset (void);
+static void sa1poll_sync (int keep);
+
 void S9xSA1Init (void)
 {
+	sa1poll_reset();
 	SA1.IRQActive = FALSE;
 	SA1.WaitingForInterrupt = FALSE;
 	SA1.Flags = 0;
@@ -355,6 +359,7 @@ static void S9xSA1SetBWRAMMemMap (uint8_t val)
 
 void S9xSA1PostLoadState (void)
 {
+	sa1poll_reset();
 	SA1.ShiftedPB = (uint32_t) SA1Registers.PB << 16;
 	SA1.ShiftedDB = (uint32_t) SA1Registers.DB << 16;
 
@@ -820,6 +825,7 @@ static void S9xSA1DMA (void)
 
 void S9xSetSA1 (uint8_t byte, uint32_t address)
 {
+	sa1poll_sync(0);
 	switch (address)
 	{
 		case 0x2200:
@@ -1318,6 +1324,320 @@ static INLINE void S9xSA1SetWord_Write1(uint16_t Word, uint32_t address, uint32_
 	S9xSA1SetByte((uint8_t) Word, address);
 }
 
+
+/* Exact fast path for SA-1 polling loops.
+ *
+ * The SA-1 runs three instructions after every S-CPU instruction and
+ * has no cycle counter of its own. A short loop that only reads plain
+ * memory (the same read-only instructions as S9xPollHint in cpuexec.c,
+ * through SA1.Map pointers) and ends in a branch back to its head is a
+ * pure function of the polled bytes. S9xSA1PollHint runs the loop on the
+ * side, from the current state, until one iteration returns to exactly
+ * the state it started from, records the state at each instruction
+ * boundary of that iteration and restores the real state. The loop
+ * writes nothing, so running it on the side changes nothing else.
+ *
+ * Later calls of S9xSA1MainLoop that find the SA-1 on one of those
+ * boundaries, the polled bytes unchanged and no interrupt, halt or
+ * register write in between only advance the boundary index by three.
+ * Any change makes the real state equal to the recorded state of the
+ * current boundary again before the call runs normally. The same happens
+ * before every SA-1 register write by the S-CPU and at the end of each
+ * frame, so save states always see real values. */
+#define SA1POLL_MAX	5	/* instructions in one iteration */
+#define SA1POLL_READS	8
+#define SA1POLL_MAX_BODY	12
+
+struct sa1poll_cpu
+{
+	struct SSA1Registers	r;
+	uint8_t			c, z, n, v, ob;
+};
+
+static struct
+{
+	uint8_t			armed, active, busy, k, phase, nreads;
+	uint32_t		head;
+	uint32_t		flags;
+	struct SOpcodes		*ops;
+	uint8_t			*pcbase;
+	uint8_t			*rp[SA1POLL_READS];
+	uint8_t			rv[SA1POLL_READS];
+	struct sa1poll_cpu	s[SA1POLL_MAX];
+}				sa1poll;
+
+static uint32_t			sa1poll_bad_head = 0xffffffff, sa1poll_bad_key;
+
+static void sa1poll_get (struct sa1poll_cpu *s)
+{
+	memset(s, 0, sizeof(*s));
+	memcpy(&s->r, &SA1Registers, sizeof(s->r));
+	s->c = SA1._Carry;
+	s->z = SA1._Zero;
+	s->n = SA1._Negative;
+	s->v = SA1._Overflow;
+	s->ob = SA1OpenBus;
+}
+
+static void sa1poll_put (const struct sa1poll_cpu *s)
+{
+	memcpy(&SA1Registers, &s->r, sizeof(s->r));
+	SA1._Carry = s->c;
+	SA1._Zero = s->z;
+	SA1._Negative = s->n;
+	SA1._Overflow = s->v;
+	SA1OpenBus = s->ob;
+}
+
+/* Make the real SA-1 state current. Keep the recorded loop if asked. */
+static void sa1poll_sync (int keep)
+{
+	if (sa1poll.active)
+	{
+		sa1poll_put(&sa1poll.s[sa1poll.phase]);
+		sa1poll.active = 0;
+	}
+	if (!keep)
+		sa1poll.armed = 0;
+}
+
+void S9xSA1PollSync (void)
+{
+	sa1poll_sync(1);
+}
+
+static void sa1poll_reset (void)
+{
+	sa1poll.armed = 0;
+	sa1poll.active = 0;
+	sa1poll.busy = 0;
+	sa1poll_bad_head = 0xffffffff;
+}
+
+static INLINE uint8_t *sa1poll_ptr (uint32_t address)
+{
+	uint8_t	*p = SA1.Map[(address & 0xffffff) >> MEMMAP_SHIFT];
+
+	if (p < (uint8_t *) MAP_LAST)
+		return NULL;
+	return (p + (address & 0xffff));
+}
+
+/* Records the polled byte at a, and at b for a 16-bit read. */
+static int sa1poll_read (uint32_t a, uint32_t b, int wide)
+{
+	uint8_t	*p = sa1poll_ptr(a), *q = wide ? sa1poll_ptr(b) : p;
+
+	/* A word read at the end of a bank may wrap; leave it alone. */
+	if (wide && (a & 0xffff) == 0xffff)
+		return 0;
+	if (!p || !q || sa1poll.nreads + 2 > SA1POLL_READS)
+		return 0;
+	sa1poll.rp[sa1poll.nreads++] = p;
+	if (wide)
+		sa1poll.rp[sa1poll.nreads++] = q;
+	return 1;
+}
+
+/* Instruction count of the loop including its branch, or 0. Fills next[]
+   with the address after each instruction while the loop stays inside. */
+static int sa1poll_decode (uint16_t head, uint16_t branch, uint16_t *next)
+{
+	uint16_t	pc = head;
+	int		count = 0;
+
+	sa1poll.nreads = 0;
+	next[0] = head;
+	while (pc != branch)
+	{
+		uint8_t		op = SA1.PCBase[pc];
+		uint8_t		o1 = SA1.PCBase[(uint16_t) (pc + 1)];
+		int		wide = (op == 0xA6 || op == 0xA4 || op == 0xE4 || op == 0xC4 ||
+				        op == 0xAE || op == 0xAC || op == 0xEC || op == 0xCC) ?
+				       !(SA1Registers.PL & IndexFlag) : !(SA1Registers.PL & MemoryFlag);
+		uint32_t	a;
+
+		if (++count > SA1POLL_MAX - 1)
+			return 0;
+
+		switch (op)
+		{
+			case 0xA5: case 0xA6: case 0xA4: case 0x24: case 0xC5:
+			case 0xE4: case 0xC4: case 0x25: case 0x05: case 0x45:
+				a = (uint16_t) (SA1Registers.D.W + o1);
+				if (!sa1poll_read(a, (uint16_t) (a + 1), wide))
+					return 0;
+				break;
+
+			case 0xAD: case 0xAE: case 0xAC: case 0x2C: case 0xCD:
+			case 0xEC: case 0xCC: case 0x2D: case 0x0D: case 0x4D:
+				a = SA1.ShiftedDB + (o1 | (SA1.PCBase[(uint16_t) (pc + 2)] << 8));
+				if (!sa1poll_read(a, a + 1, wide))
+					return 0;
+				break;
+
+			case 0xAF: case 0xCF: case 0x2F: case 0x0F: case 0x4F:
+				a = o1 | (SA1.PCBase[(uint16_t) (pc + 2)] << 8) | (SA1.PCBase[(uint16_t) (pc + 3)] << 16);
+				if (!sa1poll_read(a, a + 1, wide))
+					return 0;
+				break;
+
+			case 0xA9: case 0xA2: case 0xA0: case 0x29: case 0x09:
+			case 0x49: case 0xC9: case 0xE0: case 0xC0: case 0x89:
+			case 0x10: case 0x30: case 0x50: case 0x70:
+			case 0x90: case 0xB0: case 0xD0: case 0xF0:
+				break;
+
+			default:
+				return 0;
+		}
+
+		pc += SA1.S9xOpLengths[op];
+		next[count] = pc;
+		if ((uint16_t) (branch - pc) > SA1POLL_MAX_BODY)
+			return 0;
+	}
+
+	return count + 1;
+}
+
+/* One SA-1 instruction exactly as S9xSA1MainLoop runs it inside a block. */
+static INLINE void sa1poll_step (void)
+{
+	uint8_t	op;
+
+	SA1OpenBus = op = SA1.PCBase[SA1Registers.PCw];
+	SA1Registers.PCw++;
+	(*SA1.S9xOpcodes[op].S9xOpcode)();
+}
+
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static void S9xSA1PollHintSlow (uint16_t end)
+{
+	struct sa1poll_cpu	real, start, now;
+	uint16_t		next[SA1POLL_MAX];
+	uint32_t		head = SA1Registers.PBPC;
+	uint32_t		key = SA1Registers.P.W | ((uint32_t) SA1Registers.D.W << 16);
+	int			k, i, round;
+
+	if (sa1poll.busy || sa1poll.active || !SA1.PCBase)
+		return;
+	if (sa1poll.armed && sa1poll.head == head)
+		return;
+
+	sa1poll.armed = 0;
+	k = sa1poll_decode(SA1Registers.PCw, (uint16_t) (end - 2), next);
+	if (!k || k > SA1POLL_MAX)
+	{
+		sa1poll_bad_head = head;
+		sa1poll_bad_key = key;
+		return;
+	}
+
+	/* Run up to two iterations on the side; the second one starts from
+	   the first one's result. */
+	sa1poll_get(&real);
+	sa1poll.busy = 1;
+	for (round = 0; round < 2; round++)
+	{
+		sa1poll_get(&start);
+		/* Never step past an instruction that left the loop. */
+		for (i = 0; i < k; i++)
+		{
+			sa1poll_get(&sa1poll.s[i]);
+			sa1poll_step();
+			if (i < k - 1 && SA1Registers.PCw != next[i + 1])
+				break;
+		}
+		sa1poll_get(&now);
+		if (i < k || SA1Registers.PBPC != head)
+			break;
+		if (!memcmp(&now, &start, sizeof(now)))
+		{
+			sa1poll.armed = 1;
+			break;
+		}
+	}
+	sa1poll.busy = 0;
+	sa1poll_put(&real);
+
+	if (sa1poll.armed)
+	{
+		sa1poll.k = k;
+		sa1poll.head = head;
+		sa1poll.flags = SA1.Flags;
+		sa1poll.ops = SA1.S9xOpcodes;
+		sa1poll.pcbase = SA1.PCBase;
+		for (i = 0; i < sa1poll.nreads; i++)
+			sa1poll.rv[i] = *sa1poll.rp[i];
+	}
+}
+
+static INLINE void S9xSA1PollHint (uint16_t end)
+{
+	if (SA1Registers.PBPC == sa1poll_bad_head &&
+	    (SA1Registers.P.W | ((uint32_t) SA1Registers.D.W << 16)) == sa1poll_bad_key)
+		return;
+	S9xSA1PollHintSlow(end);
+}
+
+/* For S9xPollHintSlow in cpuexec.c: nonzero while the next calls of
+   S9xSA1MainLoop cannot change memory and return to the same SA-1 state
+   whenever this value repeats. */
+uint32_t S9xSA1PollToken (void)
+{
+	if (sa1poll.active)
+		return 0x100 | sa1poll.phase;
+	if (!sa1poll.armed && (Memory.FillRAM[0x2200] & 0x60) && !(SA1.Flags & (NMI_FLAG | IRQ_FLAG)))
+		return 0x200;
+	return 0;
+}
+
+/* Returns 1 when this call's three instructions are only a phase step. */
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static int S9xSA1PollSkip (void)
+{
+	int	i;
+
+	if (SA1.Flags != sa1poll.flags || (SA1.Flags & (NMI_FLAG | IRQ_FLAG)) ||
+	    (Memory.FillRAM[0x2200] & 0x60) || SA1.S9xOpcodes != sa1poll.ops ||
+	    SA1.PCBase != sa1poll.pcbase)
+	{
+		sa1poll_sync(0);
+		return 0;
+	}
+	for (i = 0; i < sa1poll.nreads; i++)
+		if (*sa1poll.rp[i] != sa1poll.rv[i])
+		{
+			sa1poll_sync(0);
+			return 0;
+		}
+
+	if (!sa1poll.active)
+	{
+		struct sa1poll_cpu	now;
+
+		sa1poll_get(&now);
+		for (i = 0; i < sa1poll.k; i++)
+			if (!memcmp(&now, &sa1poll.s[i], sizeof(now)))
+				break;
+		if (i == sa1poll.k)
+		{
+			sa1poll.armed = 0;
+			return 0;
+		}
+		sa1poll.active = 1;
+		sa1poll.phase = i;
+	}
+
+	sa1poll.phase = (sa1poll.phase + 3) % sa1poll.k;
+	return 1;
+}
+
 #define CPU						SA1
 #define ICPU						SA1
 #define Registers					SA1Registers
@@ -1372,6 +1692,12 @@ void S9xSA1MainLoop (void)
 {
 	int i;
 	uint8_t sa1_quit;
+
+	if (sa1poll.armed)
+	{
+		if (S9xSA1PollSkip())
+			return;
+	}
 
 	if (SA1.Flags & NMI_FLAG)
 	{

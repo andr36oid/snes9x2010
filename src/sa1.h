@@ -253,6 +253,8 @@ uint8_t S9xSA1ReadCC1 (uint32_t bwoffset);
 int S9xSA1BWRAMWriteProtected (uint32_t bwoffset);
 void S9xSA1Init (void);
 void S9xSA1MainLoop (void);
+void S9xSA1PollSync (void);
+uint32_t S9xSA1PollToken (void);
 void S9xSA1PostLoadState (void);
 
 #define DMA_IRQ_SOURCE		32

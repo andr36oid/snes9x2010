@@ -3610,6 +3610,7 @@ static void OpCB (void)
 		CPU.WaitingForInterrupt = TRUE;
 		Registers.PCw--;
 		AddCycles(TWO_CYCLES);
+		S9xWaitHint();
 	}
 #endif	/* SA1_OPCODES*/
 }
