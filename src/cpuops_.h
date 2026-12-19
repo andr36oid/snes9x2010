@@ -3614,6 +3614,14 @@ static void OpCB (void)
 #endif	/* SA1_OPCODES*/
 }
 
+#ifndef SA1_OPCODES
+static void PollCB (void)
+{
+	OpCB();
+	S9xWaitHint();
+}
+#endif
+
 /* STP*/
 static void OpDB (void)
 {
@@ -3969,3 +3977,39 @@ struct SOpcodes S9xOpcodesSlow[256] =
 	{ OpFASlow },    { OpFB },        { OpFCSlow },    { OpFDSlow },    { OpFESlow },
 	{ OpFFSlow }
 };
+
+/* Instantiated once for each CPU. Retain the table addresses used by
+ * S9xFixCycles and the SA-1 replay state. Slow branches never poll. */
+static void SetPollOpcodes (int enabled)
+{
+	struct SOpcodes *tables[] = {
+		S9xOpcodesM1X1, S9xOpcodesM1X0, S9xOpcodesM0X1, S9xOpcodesM0X0, S9xOpcodesE1
+	};
+	unsigned i;
+
+	for (i = 0; i < sizeof(tables) / sizeof(tables[0]); i++)
+	{
+		struct SOpcodes *ops = tables[i];
+		int emulation = ops == S9xOpcodesE1;
+#define SET_BRANCH(code) \
+		ops[0x##code].S9xOpcode = emulation ? \
+			(enabled ? Poll##code##E1 : Op##code##E1) : \
+			(enabled ? Poll##code##E0 : Op##code##E0)
+		SET_BRANCH(10);
+		SET_BRANCH(30);
+		SET_BRANCH(50);
+		SET_BRANCH(70);
+		SET_BRANCH(80);
+		SET_BRANCH(90);
+		SET_BRANCH(B0);
+		SET_BRANCH(D0);
+		SET_BRANCH(F0);
+#undef SET_BRANCH
+#ifndef SA1_OPCODES
+		ops[0xCB].S9xOpcode = enabled ? PollCB : OpCB;
+#endif
+	}
+#ifndef SA1_OPCODES
+	S9xOpcodesSlow[0xCB].S9xOpcode = enabled ? PollCB : OpCB;
+#endif
+}

@@ -287,11 +287,41 @@ mOPC(OP, Memory, ADDR, WRAP, FUNC)
 		AddCycles(ONE_CYCLE);
 #define BRANCH_PCH_CHECK(E, newPC) BRANCH_PCH_CHECK_##E(newPC)
 
+/* A short backward branch may close an S-CPU polling loop (see
+ * S9xPollHint in cpuexec.c). */
+#ifdef SA1_OPCODES
+#define BRANCH_SAME_BLOCK(newPC) \
+	if ((uint16_t) (Registers.PCw - newPC.W) <= SA1POLL_MAX_BODY + 2) \
+	{ \
+		uint16_t _end = Registers.PCw; \
+		Registers.PCw = newPC.W; \
+		S9xSA1PollHint(_end); \
+	} \
+	else \
+		Registers.PCw = newPC.W;
+#else
+#define BRANCH_SAME_BLOCK(newPC) \
+	if ((uint16_t) (Registers.PCw - newPC.W) <= POLL_MAX_BODY + 2) \
+	{ \
+		uint16_t _end = Registers.PCw; \
+		Registers.PCw = newPC.W; \
+		S9xPollHint(_end); \
+	} \
+	else \
+		Registers.PCw = newPC.W;
+#endif
+
+#define BRANCH_PLAIN(newPC) Registers.PCw = newPC.W;
+
 #define bOP(OP, REL, COND, CHK, E) \
-static void Op##OP (void) \
+	MAKE_BRANCH(Op##OP, REL##_J, COND, E, BRANCH_PLAIN) \
+	MAKE_BRANCH(Poll##OP, REL##_J, COND, E, BRANCH_SAME_BLOCK)
+
+#define MAKE_BRANCH(NAME, REL, COND, E, SAME_BLOCK) \
+static void NAME (void) \
 { \
 	pair	newPC; \
-	newPC.W = REL##_J(); \
+	newPC.W = REL(); \
 	if (COND) \
 	{ \
 		AddCycles(ONE_CYCLE); \
@@ -299,7 +329,7 @@ static void Op##OP (void) \
 		if ((Registers.PCw & ~MEMMAP_MASK) != (newPC.W & ~MEMMAP_MASK)) \
 			S9xSetPCBase(ICPU.ShiftedPB + newPC.W); \
 		else \
-			Registers.PCw = newPC.W; \
+			SAME_BLOCK(newPC) \
 	} \
 }
 
