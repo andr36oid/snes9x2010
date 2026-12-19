@@ -1696,16 +1696,18 @@ void S9xSA1SetPolling (int enabled)
 	SetPollOpcodes(enabled);
 }
 
+/* Only the polling frame loop and its probes call this entry. */
+void S9xSA1PollLoop (void)
+{
+	if (sa1poll.armed && S9xSA1PollSkip())
+		return;
+	S9xSA1MainLoop();
+}
+
 void S9xSA1MainLoop (void)
 {
 	int i;
 	uint8_t sa1_quit;
-
-	if (sa1poll.armed)
-	{
-		if (S9xSA1PollSkip())
-			return;
-	}
 
 	if (SA1.Flags & NMI_FLAG)
 	{
@@ -1759,7 +1761,10 @@ void S9xSA1MainLoop (void)
 			Opcodes = S9xOpcodesSlow;
 		}
 
-		if ((SA1Registers.PCw & MEMMAP_MASK) + SA1.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
+		/* All 65c816 instructions are at most four bytes. Only the last
+		 * four offsets can require the mode-specific length lookup. */
+		if ((SA1Registers.PCw & MEMMAP_MASK) >= MEMMAP_BLOCK_SIZE - 4 &&
+		    (SA1Registers.PCw & MEMMAP_MASK) + SA1.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
 		{
 			uint32_t	oldPC = SA1Registers.PBPC;
 			S9xSA1SetPCBase(SA1Registers.PBPC);

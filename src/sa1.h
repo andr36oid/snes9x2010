@@ -253,6 +253,7 @@ uint8_t S9xSA1ReadCC1 (uint32_t bwoffset);
 int S9xSA1BWRAMWriteProtected (uint32_t bwoffset);
 void S9xSA1Init (void);
 void S9xSA1MainLoop (void);
+void S9xSA1PollLoop (void);
 void S9xSA1PollSync (void);
 void S9xSA1SetPolling (int enabled);
 uint32_t S9xSA1PollToken (void);

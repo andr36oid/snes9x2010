@@ -202,23 +202,18 @@ static uint8_t idle_loop_elimination_enable;
 
 static uint8_t finishedFrame = false;
 
-/* Counts S9xDoHEventProcessing calls for S9xPollHint. */
-static uint32_t poll_events;
+/* Only a poll probe reads this latch. Probes cannot nest. */
+static uint8_t poll_event;
 #define POLL_MAX_BODY	12
 static void SetPollOpcodes (int enabled);
 
-void S9xMainLoop (void)
+/* The cartridge and option cannot change inside a frame. Specialize the
+ * loop here so the common path has no per-opcode chip or replay test. */
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
+static INLINE void RunCPUFrame (void (*sa1_step)(void))
 {
-	/* The tables survive resets and state loads. Switch before the first
-	 * opcode after a mode change, once the new cartridge is known. */
-	static int previous = 0;
-	int enabled = Settings.SkipWaitLoops && !Settings.SuperFX;
-	if (enabled != previous)
-	{
-		S9xSA1SetPolling(enabled);
-		SetPollOpcodes(enabled);
-		previous = enabled;
-	}
 	do
 	{
 		do
@@ -294,7 +289,10 @@ void S9xMainLoop (void)
 				OpenBus = Op;
 			}
 
-			if ((Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
+			/* All 65c816 instructions are at most four bytes. Only the last
+			 * four offsets can require the mode-specific length lookup. */
+			if ((Registers.PCw & MEMMAP_MASK) >= MEMMAP_BLOCK_SIZE - 4 &&
+			    (Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
 			{
 				uint8_t	*oldPCBase = CPU.PCBase;
 
@@ -307,8 +305,8 @@ void S9xMainLoop (void)
 			(*Opcodes[Op].S9xOpcode)();
 
 
-			if (Settings.SA1)
-				S9xSA1MainLoop();
+			if (sa1_step)
+				sa1_step();
 
 		#if (S9X_ACCURACY_LEVEL <= 2)
 			while (CPU.Cycles >= CPU.NextEvent)
@@ -335,9 +333,30 @@ void S9xMainLoop (void)
 			break;
 		}
 	} while (!finishedFrame);
+}
 
-	if (Settings.SA1)
+void S9xMainLoop (void)
+{
+	/* The tables survive resets and state loads. Switch before the first
+	 * opcode after a mode change, once the new cartridge is known. */
+	static int previous = 0;
+	int enabled = Settings.SkipWaitLoops && !Settings.SuperFX;
+	if (enabled != previous)
+	{
+		S9xSA1SetPolling(enabled);
+		SetPollOpcodes(enabled);
+		previous = enabled;
+	}
+
+	if (!Settings.SA1)
+		RunCPUFrame(NULL);
+	else if (!enabled)
+		RunCPUFrame(S9xSA1MainLoop);
+	else
+	{
+		RunCPUFrame(S9xSA1PollLoop);
 		S9xSA1PollSync();
+	}
 }
 
 
@@ -967,7 +986,7 @@ void S9xDoHEventProcessing (void)
 {
 	uint8_t tmp;
 
-	poll_events++;
+	poll_event = 1;
 
 	switch (CPU.WhichEvent)
 	{
@@ -1423,7 +1442,7 @@ static void S9xPollHintSlow (uint16_t end)
 	uint16_t		next[POLL_MAX_INSN + 1];
 	uint32_t		head = Registers.PBPC;
 	uint32_t		key = Registers.P.W | ((uint32_t) Registers.D.W << 16);
-	uint32_t		token = 0, events;
+	uint32_t		token = 0;
 	int32_t			delta, limit, room;
 	int			count, i, round, hv = 0;
 
@@ -1449,7 +1468,7 @@ static void S9xPollHintSlow (uint16_t end)
 	memcpy(&i0, &ICPU, sizeof(i0));
 	memcpy(&c0, &CPU, sizeof(c0));
 	ob0 = OpenBus;
-	events = poll_events;
+	poll_event = 0;
 
 	/* Rounds as S9xMainLoop runs them. Every instruction checked here lies
 	   inside this memory block, so its block-boundary check cannot fire. A
@@ -1470,7 +1489,7 @@ static void S9xPollHintSlow (uint16_t end)
 			(*ICPU.S9xOpcodes[op].S9xOpcode)();
 
 			if (Settings.SA1)
-				S9xSA1MainLoop();
+				S9xSA1PollLoop();
 
 			if (CPU.Flags || finishedFrame)
 				break;
@@ -1478,7 +1497,7 @@ static void S9xPollHintSlow (uint16_t end)
 				break;
 		}
 
-		if (i <= count || Registers.PBPC != head || events != poll_events)
+		if (i <= count || Registers.PBPC != head || poll_event)
 		{
 			poll_active = 0;
 			return;
