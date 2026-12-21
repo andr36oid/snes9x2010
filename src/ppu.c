@@ -5197,6 +5197,29 @@ static void S9xDoDMA (void)
 									default:
 										while (count > 1)
 										{
+											/* Eight sequential low/high writes within one tile
+											 * invalidate exactly the same cache entries. Keep the
+											 * first write's renderer drain and invalidation. Never
+											 * combine bytes across a CPU event or an HDMA abort. */
+											if (count >= 16 && inc == 1 && p <= 0xfff0 &&
+											    PPU.VMA.High && PPU.VMA.Increment == 1 &&
+											    !PPU.VMA.FullGraphicCount && !(PPU.VMA.Address & 7) &&
+											    !CPU.HDMARanInDMA && CPU.Cycles + 16 * SLOW_ONE_CYCLE < CPU.NextEvent &&
+											    CHECK_INBLANK)
+											{
+												uint32_t address = (PPU.VMA.Address << 1) & 0xffff;
+												unsigned int i;
+												REGISTER_2118(base[p]);
+												for (i = 1; i < 16; i++)
+													Memory.VRAM[address + i] = base[p + i];
+												PPU.VMA.Address += 8;
+												d->TransferBytes -= 16;
+												d->AAddress += 16;
+												p += 16;
+												count -= 16;
+												CPU.Cycles += 16 * SLOW_ONE_CYCLE;
+												continue;
+											}
 											Work = *(base + p);
 											if (CHECK_INBLANK)
 												REGISTER_2118(Work);
